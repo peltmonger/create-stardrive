@@ -3,12 +3,14 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 // Pin a released boilerplate for reproducible compatibility checks.
 // Refresh this baseline when a Stardrive release changes generated-project behavior.
-const boilerplateVersion = "1.7.0";
+const boilerplateVersion = "1.7.7";
+const legacy = process.argv.includes("--wrangler");
 const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), "create-stardrive-smoke-"));
 const fixtureName = "stardrive-smoke";
 const fixtureDir = path.join(fixtureRoot, fixtureName);
@@ -21,8 +23,8 @@ function assertMissing(relativePath) {
   assert.equal(fs.existsSync(path.join(fixtureDir, relativePath)), false, `${relativePath} should be removed`);
 }
 
-function readPackageJson() {
-  const content = fs.readFileSync(path.join(fixtureDir, "package.json"), "utf8");
+function readPackageJson(dir = fixtureDir) {
+  const content = fs.readFileSync(path.join(dir, "package.json"), "utf8");
   assert.equal(content.endsWith("\n"), true, "package.json should end with a newline");
   return JSON.parse(content);
 }
@@ -62,13 +64,20 @@ function assertDefaultProject() {
     "src/pages/faq.astro",
     "src/pages/integration",
     "src/pages/events",
-    "wrangler.jsonc",
+    legacy ? "wrangler.jsonc" : "cloudflare.config.ts",
   ]) {
     assert.equal(fs.existsSync(path.join(fixtureDir, entry)), true, `${entry} should be retained by default`);
   }
+  const deps = { ...pkg.dependencies, ...pkg.devDependencies };
+  assert.ok(deps["@astrojs/cloudflare"]);
+  assert.ok(deps[legacy ? "wrangler" : "cf"]);
+  if (!legacy) {
+    assert.ok(deps["@cloudflare/build-output-utils"]);
+    assert.equal(pkg.scripts.deploy, "cf deploy --prebuilt");
+  }
 }
 
-async function applyTrimmedFeatures() {
+async function applyTrimmedFeatures(dir, features) {
   const runnerPath = path.join(fixtureRoot, "apply-trimmed-features.mjs");
   await build({
     bundle: true,
@@ -76,12 +85,32 @@ async function applyTrimmedFeatures() {
     outfile: runnerPath,
     platform: "node",
     stdin: {
-      contents: `import { applyFeatureRemovals } from ${JSON.stringify(path.join(repoRoot, "src/features.ts"))}; applyFeatureRemovals(process.argv[2], ["blog", "faq", "integrations", "events", "cloudflare"]);`,
+      contents: `import { applyFeatureRemovals } from ${JSON.stringify(path.join(repoRoot, "src/features.ts"))}; applyFeatureRemovals(process.argv[2], process.argv.slice(3));`,
       loader: "ts",
       resolveDir: repoRoot,
     },
   });
-  run("node", [runnerPath, fixtureDir]);
+  run("node", [runnerPath, dir, ...features]);
+}
+
+function assertStatic(dir) {
+  const pkg = readPackageJson(dir);
+  const deps = { ...pkg.dependencies, ...pkg.devDependencies };
+  const files = [
+    "cloudflare.config.ts", "wrangler.jsonc", "worker-configuration.d.ts",
+    "scripts/fixWranglerConfig.js", "scripts/purgeCloudflareCache.js", "public/_headers", "public/_redirects",
+  ];
+  assert.deepEqual([
+    ...files.filter(file => fs.existsSync(path.join(dir, file))),
+    ...["cf", "wrangler", "@astrojs/cloudflare", "@cloudflare/build-output-utils"].filter(name => name in deps),
+    ...["deploy", "generate-types", "purge:cloudflare"].filter(name => name in pkg.scripts),
+  ], [], "Cloudflare leftovers");
+  assert.equal(pkg.scripts["check:type"], "tsc --noEmit");
+  const read = file => fs.readFileSync(path.join(dir, file), "utf8");
+  assert.doesNotMatch(read("astro.config.ts"), /@astrojs\/cloudflare|adapter:\s*cloudflare/);
+  assert.doesNotMatch(read("tsconfig.json"), /\.cloudflare\/|worker-configuration/);
+  assert.doesNotMatch(read("scripts/postbuild.js"), /fixWranglerConfig/);
+  if (!legacy) assert.doesNotMatch(read("scripts/buildAssets.js"), /@cloudflare|cloudflare\.config|getWorkerAssetsDir/);
 }
 
 function assertTrimmedProject() {
@@ -90,18 +119,11 @@ function assertTrimmedProject() {
     "src/pages/faq.astro",
     "src/pages/integration",
     "src/pages/events",
-    "wrangler.jsonc",
-    "worker-configuration.d.ts",
-    "scripts/fixWranglerConfig.js",
-    "public/_headers",
-    "public/_redirects",
   ]) {
     assertMissing(entry);
   }
 
-  const trimmedPackage = readPackageJson();
-  assert.equal(trimmedPackage.scripts["generate-types"], undefined);
-  assert.equal(trimmedPackage.scripts["check:type"], "tsc --noEmit");
+  assertStatic(fixtureDir);
 
   const footerNav = fs.readFileSync(path.join(fixtureDir, "src/components/layout/nav/footer-nav.astro"), "utf8");
   assert.equal(
@@ -144,16 +166,25 @@ if (process.env.STARDRIVE_TEMPLATE_DIR) {
   run("node", [path.join(repoRoot, "bin/index.js"), fixtureName, "--version", boilerplateVersion, "--no-install"], { cwd: fixtureRoot });
 }
 assertDefaultProject();
-if (process.env.STARDRIVE_TEMPLATE_DIR && !process.argv.includes("--skip-install")) {
-  run("npm", ["install"], { cwd: fixtureDir });
-  run("npm", ["run", "check"], { cwd: fixtureDir });
-  run("npm", ["run", "build"], { cwd: fixtureDir });
-  // Restore a source-only tree before structural assertions and feature removal.
-  for (const entry of ["node_modules", "dist", ".astro", ".wrangler", "package-lock.json"]) {
-    fs.rmSync(path.join(fixtureDir, entry), { recursive: true, force: true });
-  }
+const staticDir = path.join(fixtureRoot, "static-only");
+fs.cpSync(fixtureDir, staticDir, { recursive: true });
+await applyTrimmedFeatures(staticDir, ["cloudflare"]);
+assertStatic(staticDir);
+if (!legacy) {
+  const { buildAssetsDir } = await import(pathToFileURL(path.join(staticDir, "scripts/buildAssets.js")));
+  assert.equal(buildAssetsDir, path.join(staticDir, "dist"));
 }
-await applyTrimmedFeatures();
+assert.ok(fs.existsSync(path.join(staticDir, "src/pages/blog")));
+assert.equal(readPackageJson(staticDir).scripts.postbuild, readPackageJson().scripts.postbuild);
+if (!process.argv.includes("--skip-install")) {
+  // Keep adapter output and generated types out of the trimmed build.
+  const cwd = path.join(fixtureRoot, "default-project");
+  fs.cpSync(fixtureDir, cwd, { recursive: true });
+  run("npm", ["install"], { cwd });
+  run("npm", ["run", "check"], { cwd });
+  run("npm", ["run", "build"], { cwd });
+}
+await applyTrimmedFeatures(fixtureDir, ["blog", "faq", "integrations", "events", "cloudflare"]);
 assertTrimmedProject();
 
 if (!process.argv.includes("--skip-install")) {

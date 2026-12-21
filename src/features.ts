@@ -299,12 +299,22 @@ function removeCloudflare(targetDir: string): void {
     "scripts/fixWranglerConfig.js",
     "worker-configuration.d.ts",
     "wrangler.jsonc",
+    "cloudflare.config.ts",
     "public/_headers",
     "public/_redirects",
   ]);
 
   editFile(targetDir, "scripts/postbuild.js", (content) =>
     removeLines(content, /await import\(['"]\.\/fixWranglerConfig\.js['"]\);/),
+  );
+
+  // Both postbuild consumers still need the static asset directory.
+  editFile(targetDir, "scripts/buildAssets.js", (content) =>
+    removeLines(content, /^import (?:\{ getWorkerAssetsDir \} from '@cloudflare\/build-output-utils'|\{ existsSync \} from 'node:fs');/)
+      .replace("existsSync(join(root, 'cloudflare.config.ts')) ? getWorkerAssetsDir(root) : ", ""),
+  );
+  editFile(targetDir, "tsconfig.json", (content) =>
+    content.replace(/,\s*"(?:\.cloudflare\/types\/index\.d\.ts|\.cloudflare\/output|\.\/worker-configuration\.d\.ts)"/g, ""),
   );
 
   editFile(targetDir, "astro.config.ts", (content) => {
@@ -325,6 +335,7 @@ function removeCloudflare(targetDir: string): void {
 
     if (pkg.scripts) {
       delete pkg.scripts["purge:cloudflare"];
+      if (pkg.scripts.deploy === "cf deploy --prebuilt") delete pkg.scripts.deploy;
       delete pkg.scripts["generate-types"];
       if (pkg.scripts["check:type"]) {
         pkg.scripts["check:type"] = pkg.scripts["check:type"].replace(
@@ -333,13 +344,12 @@ function removeCloudflare(targetDir: string): void {
         );
       }
     }
-    if (pkg.dependencies) {
-      delete pkg.dependencies["@astrojs/cloudflare"];
-      delete pkg.dependencies["wrangler"];
-    }
-    if (pkg.devDependencies) {
-      delete pkg.devDependencies["@astrojs/cloudflare"];
-      delete pkg.devDependencies["wrangler"];
+    for (const deps of [pkg.dependencies, pkg.devDependencies]) {
+      if (!deps) continue;
+      delete deps["@astrojs/cloudflare"];
+      delete deps["wrangler"];
+      delete deps["cf"];
+      delete deps["@cloudflare/build-output-utils"];
     }
 
     fs.writeFileSync(packageJsonPath, `${JSON.stringify(pkg, null, 2)}\n`);

@@ -2,7 +2,7 @@
 
 Launchpad to start the Astro Stardrive boilerplate.
 
-For the candidate Stardrive template, use patched Node 22.23.5+, 24.22.3+, or 26.13.1+. This repository pins Node 24.22.3 for development and CI. Released templates retain their own engine requirements until updated. The CLI's own `>=18` engine declaration is separate from the generated project's Node requirement; generating a project does not upgrade your runtime.
+Stardrive 1.7.7 requires Node `^22.24.0 || ^24.24.0 || >=26.15.1`. This repository pins Node 24.24.0 for development and CI. Other templates retain their own engine requirements. The CLI's own `>=18` engine declaration is separate from the generated project's Node requirement; generating a project does not upgrade your runtime.
 
 It helps you getting Stardrive installed and also auto-adjusts some details for better fit.
 
